@@ -41,20 +41,69 @@ type PlayerState = {
 };
 
 /**
- * Exactly one <audio> element for the whole app. It lives at module level so it
- * is never remounted by React — required for Media Session background playback.
+ * Two <audio> elements at module level (never remounted by React). Track
+ * changes play the OTHER element — the next track is preloaded into it —
+ * rather than swapping src on the playing one. iOS eventually silences
+ * background playback after several src swaps on the same element (the
+ * clock keeps ticking with no sound); alternating preloaded elements keeps
+ * the audio session genuinely alive with the screen off.
  * crossOrigin="anonymous" lets the service worker read/slice audio responses
  * (needs CORS enabled on the storage origin in r2 mode; same-origin in local).
  */
-export const audio: HTMLAudioElement | null =
+const els: HTMLAudioElement[] =
   typeof window === "undefined"
-    ? null
-    : (() => {
+    ? []
+    : [0, 1].map(() => {
         const a = new Audio();
         a.preload = "auto";
         a.crossOrigin = "anonymous";
         return a;
-      })();
+      });
+let active = 0;
+
+/** The element currently (or about to be) playing. */
+export function getAudio(): HTMLAudioElement | null {
+  return els[active] ?? null;
+}
+
+/** The idle element — preloads the upcoming track between swaps. */
+export function getIdleAudio(): HTMLAudioElement | null {
+  return els[1 - active] ?? null;
+}
+
+function sameUrl(a: string | undefined, b: string) {
+  try {
+    return !!a && new URL(a).href === new URL(b, location.href).href;
+  } catch {
+    return false;
+  }
+}
+
+/** Switch playback to a URL: prefer the idle element if it already holds it. */
+function playUrl(url: string) {
+  const cur = els[active];
+  const idle = els[1 - active];
+  if (!cur || !idle) return;
+  const target = sameUrl(idle.src, url) ? idle : cur;
+  const other = target === cur ? idle : cur;
+  if (target === cur && !sameUrl(cur.src, url)) cur.src = url;
+  if (target !== cur) {
+    // release the old element so it can preload the track after this one
+    other.pause();
+    other.removeAttribute("src");
+    other.load();
+    active = 1 - active;
+  }
+  startAudio();
+}
+
+/** Preload a URL into the idle element (buffers without playing). */
+export function preloadUrl(url: string) {
+  const idle = els[1 - active];
+  if (!idle || sameUrl(idle.src, url)) return;
+  idle.src = url;
+  idle.load(); // preload="auto" → browser buffers it
+}
 
 /**
  * Start playback, with a retry: Safari/WebView sometimes refuses a play()
@@ -65,14 +114,15 @@ export const audio: HTMLAudioElement | null =
  * "playing" state.
  */
 function startAudio() {
-  if (!audio) return;
-  audio.play().catch(() => {
+  const el = els[active];
+  if (!el) return;
+  el.play().catch(() => {
     const retry = () => {
       if (!usePlayer.getState().playing) return; // user changed their mind
-      audio.play().catch(() => usePlayer.setState({ playing: false }));
+      el.play().catch(() => usePlayer.setState({ playing: false }));
     };
-    if (audio.readyState >= 1) retry();
-    else audio.addEventListener("loadeddata", retry, { once: true });
+    if (el.readyState >= 1) retry();
+    else el.addEventListener("loadeddata", retry, { once: true });
   });
 }
 
@@ -95,7 +145,8 @@ function continueStationAfter() {
     if (!tracks) return;
     const s = usePlayer.getState();
     if (s.contextKind !== "station") return;
-    if (!audio || !audio.ended) return; // user replayed/switched — leave it
+    const el = els[active];
+    if (!el || !el.ended) return; // user replayed/switched — leave it
     const endedId = s.queue[s.index]?.id;
     s.playQueue(tracks.filter((t) => t.id !== endedId), 0, "station");
   });
@@ -117,23 +168,14 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     if (tracks.length === 0) return;
     const index = Math.min(Math.max(startIndex, 0), tracks.length - 1);
     set({ queue: tracks, index, position: 0, contextKind: kind });
-    const t = tracks[index];
-    if (audio) {
-      if (!audio.src || new URL(audio.src).href !== new URL(t.audioUrl, location.href).href) {
-        audio.src = t.audioUrl;
-      }
-      startAudio();
-    }
+    playUrl(tracks[index].audioUrl);
     set({ playing: true });
   },
 
   playStation: (seed) => {
     // start the seed immediately with a one-track queue…
     set({ queue: [seed], index: 0, position: 0, contextKind: "station" });
-    if (audio) {
-      audio.src = seed.audioUrl;
-      startAudio();
-    }
+    playUrl(seed.audioUrl);
     set({ playing: true });
 
     // …then extend with a popularity-weighted sample of everything, so the
@@ -213,11 +255,12 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   },
 
   toggle: () => {
-    if (!audio) return;
+    const el = els[active];
+    if (!el) return;
     const t = get().queue[get().index];
     if (!t) return;
-    if (audio.paused) startAudio();
-    else audio.pause();
+    if (el.paused) startAudio();
+    else el.pause();
     // playing state is synced by the play/pause events in bindAudio()
   },
 
@@ -254,62 +297,77 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   },
 
   seek: (sec) => {
-    if (audio && Number.isFinite(sec)) {
-      audio.currentTime = sec;
+    const el = els[active];
+    if (el && Number.isFinite(sec)) {
+      el.currentTime = sec;
       set({ position: sec });
     }
   },
 }));
 
 let bound = false;
-/** Wire audio element events to the store. Call once from a client effect. */
+/** Wire both audio elements' events to the store (only the active one is
+ *  heeded). Call once from a client effect. */
 export function bindAudio() {
-  if (!audio || bound) return;
+  if (els.length === 0 || bound) return;
   bound = true;
 
   let consecutiveErrors = 0;
 
-  audio.addEventListener("play", () => {
-    usePlayer.setState({ playing: true });
-    // playbackState marks the session as actively audible — this is what
-    // Android keys its ongoing-media-notification exemption off
-    if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
-  });
-  audio.addEventListener("pause", () => {
-    usePlayer.setState({ playing: false });
-    if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
-  });
-  audio.addEventListener("ended", () => {
-    const s = usePlayer.getState();
-    if (s.repeatOne) {
-      s.seek(0);
-      audio?.play().catch(() => {});
-    } else {
-      s.next();
-    }
-  });
-  audio.addEventListener("playing", () => {
-    consecutiveErrors = 0;
-  });
+  for (const el of els) {
+    // events from the idle element are ignored — only the active one drives
+    // the store
+    const isActive = () => els[active] === el;
 
-  // a track that fails to load (bad file, offline, codec) must not silently
-  // stop the queue — skip to the next one, give up after 5 in a row
-  audio.addEventListener("error", () => {
-    const s = usePlayer.getState();
-    if (s.index + 1 < s.queue.length && consecutiveErrors < 5) {
-      consecutiveErrors++;
-      s.next();
-    } else {
+    el.addEventListener("play", () => {
+      if (!isActive()) return;
+      usePlayer.setState({ playing: true });
+      // playbackState marks the session as actively audible — this is what
+      // Android keys its ongoing-media-notification exemption off
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
+    });
+    el.addEventListener("pause", () => {
+      if (!isActive()) return;
       usePlayer.setState({ playing: false });
-    }
-  });
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
+    });
+    el.addEventListener("ended", () => {
+      if (!isActive()) return;
+      const s = usePlayer.getState();
+      if (s.repeatOne) {
+        s.seek(0);
+        el.play().catch(() => {});
+      } else {
+        s.next();
+      }
+    });
+    el.addEventListener("playing", () => {
+      if (!isActive()) return;
+      consecutiveErrors = 0;
+    });
 
-  audio.addEventListener("timeupdate", () =>
-    usePlayer.setState({ position: audio.currentTime }),
-  );
-  audio.addEventListener("loadedmetadata", () =>
-    usePlayer.setState({ duration: audio.duration || 0 }),
-  );
+    // a track that fails to load (bad file, offline, codec) must not silently
+    // stop the queue — skip to the next one, give up after 5 in a row
+    el.addEventListener("error", () => {
+      if (!isActive()) return;
+      const s = usePlayer.getState();
+      if (s.index + 1 < s.queue.length && consecutiveErrors < 5) {
+        consecutiveErrors++;
+        s.next();
+      } else {
+        usePlayer.setState({ playing: false });
+      }
+    });
+
+    el.addEventListener("timeupdate", () => {
+      if (!isActive()) return;
+      usePlayer.setState({ position: el.currentTime });
+    });
+    el.addEventListener("loadedmetadata", () => {
+      if (!isActive()) return;
+      usePlayer.setState({ duration: el.duration || 0 });
+    });
+  }
 }
 
 // ---------- auth probe (shared, cached for the page lifetime) ----------

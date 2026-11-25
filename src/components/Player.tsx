@@ -3,11 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
-  audio,
   bindAudio,
   drainAccumulator,
+  getAudio,
   getClientUuid,
   observeTime,
+  preloadUrl,
   probeAuthed,
   startAccumulating,
   usePlayer,
@@ -67,13 +68,13 @@ export function Player() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // bind audio events + accumulated-seconds observer, once
+  // bind audio events + accumulated-seconds observer, once — attached to
+  // whichever element is active at event time
   useEffect(() => {
     bindAudio();
-    const a = audio;
-    if (!a) return;
-    const onTime = () => observeTime(a.currentTime);
-    const onPause = () => {
+    const onTime = (e: Event) => observeTime((e.target as HTMLAudioElement).currentTime);
+    const onPause = (e: Event) => {
+      if (e.target !== getAudio()) return;
       const { trackId, seconds } = drainAccumulator();
       sendBeacon(trackId, seconds);
     };
@@ -83,14 +84,16 @@ export function Player() {
         sendBeacon(trackId, seconds);
       }
     };
-    a.addEventListener("timeupdate", onTime);
-    a.addEventListener("pause", onPause);
-    a.addEventListener("ended", onPause);
     document.addEventListener("visibilitychange", onVisibility);
+    // media events don't bubble, but they DO travel through document in the
+    // capture phase — one delegated listener covers whichever element is active
+    document.addEventListener("timeupdate", onTime, true);
+    document.addEventListener("pause", onPause, true);
+    document.addEventListener("ended", onPause, true);
     return () => {
-      a.removeEventListener("timeupdate", onTime);
-      a.removeEventListener("pause", onPause);
-      a.removeEventListener("ended", onPause);
+      document.removeEventListener("timeupdate", onTime, true);
+      document.removeEventListener("pause", onPause, true);
+      document.removeEventListener("ended", onPause, true);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
@@ -121,8 +124,8 @@ export function Player() {
         /* action unsupported */
       }
     };
-    set("play", () => audio?.play().catch(() => {}));
-    set("pause", () => audio?.pause());
+    set("play", () => getAudio()?.play().catch(() => {}));
+    set("pause", () => getAudio()?.pause());
     set("previoustrack", () => usePlayer.getState().prev());
     set("nexttrack", () => usePlayer.getState().next());
     set("seekto", (d) => {
@@ -175,14 +178,19 @@ export function Player() {
     return () => clearInterval(id);
   }, []);
 
-  // preload the next track into the service-worker playback cache (also what
-  // lets background "next track" work on iOS). Re-run when the queue extends
-  // (e.g. a station queue arriving right after the seed starts).
+  // preload the next track: into the idle <audio> element (so iOS can swap
+  // to an already-loaded element in the background — swapping src on the
+  // playing one eventually goes silent) and into the service-worker playback
+  // cache (offline). Re-run when the queue extends (e.g. a station queue
+  // arriving right after the seed starts).
   const trackId = track?.id;
   useEffect(() => {
     if (!trackId) return;
     const nxt = usePlayer.getState().queue[usePlayer.getState().index + 1];
-    if (nxt) fetch(nxt.audioUrl).catch(() => {});
+    if (nxt) {
+      preloadUrl(nxt.audioUrl);
+      fetch(nxt.audioUrl).catch(() => {});
+    }
   }, [trackId, queueLength]);
 
   // drag up anywhere on the bar to open the full player — the sheet rises
