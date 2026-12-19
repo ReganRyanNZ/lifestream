@@ -9,6 +9,10 @@ export type PlayContextKind = "station" | "album" | "playlist" | "list";
 type PlayerState = {
   queue: TrackDTO[];
   index: number;
+  /** Tracks played before the current one (oldest → newest). Kept across
+   *  queue replacements, so a song from minutes ago stays replayable even
+   *  after the queue itself is gone. */
+  history: TrackDTO[];
   playing: boolean;
   position: number;
   duration: number;
@@ -34,6 +38,9 @@ type PlayerState = {
   switchToAlbum: () => Promise<void>;
   /** Move a queued track to a new position (drag-to-reorder in Up next). */
   moveQueueItem: (from: number, to: number) => void;
+  /** Replay a track from the played-history: it starts immediately and what
+   *  was up next stays queued, just shifted down one spot. */
+  playPast: (track: TrackDTO) => void;
   toggle: () => void;
   next: () => void;
   prev: () => void;
@@ -77,6 +84,17 @@ function sameUrl(a: string | undefined, b: string) {
   } catch {
     return false;
   }
+}
+
+/** How many played tracks stay replayable above the queue. */
+const HISTORY_CAP = 100;
+
+/** Append a track to the played-history, dropping the oldest past the cap. */
+function remember(history: TrackDTO[], track: TrackDTO): TrackDTO[] {
+  const next =
+    history.length >= HISTORY_CAP ? history.slice(history.length - HISTORY_CAP + 1) : history.slice();
+  next.push(track);
+  return next;
 }
 
 /** Switch playback to a URL: prefer the idle element if it already holds it. */
@@ -155,6 +173,7 @@ function continueStationAfter() {
 export const usePlayer = create<PlayerState>((set, get) => ({
   queue: [],
   index: 0,
+  history: [],
   playing: false,
   position: 0,
   duration: 0,
@@ -167,14 +186,35 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   playQueue: (tracks, startIndex = 0, kind = "list") => {
     if (tracks.length === 0) return;
     const index = Math.min(Math.max(startIndex, 0), tracks.length - 1);
-    set({ queue: tracks, index, position: 0, contextKind: kind });
+    // the song being left becomes history — it stays replayable from the
+    // queue panel even when this call replaces the queue outright
+    const s = get();
+    const outgoing = s.queue[s.index];
+    set({
+      queue: tracks,
+      index,
+      position: 0,
+      contextKind: kind,
+      history:
+        outgoing && outgoing.id !== tracks[index].id
+          ? remember(s.history, outgoing)
+          : s.history,
+    });
     playUrl(tracks[index].audioUrl);
     set({ playing: true });
   },
 
   playStation: (seed) => {
     // start the seed immediately with a one-track queue…
-    set({ queue: [seed], index: 0, position: 0, contextKind: "station" });
+    const s = get();
+    const outgoing = s.queue[s.index];
+    set({
+      queue: [seed],
+      index: 0,
+      position: 0,
+      contextKind: "station",
+      history: outgoing && outgoing.id !== seed.id ? remember(s.history, outgoing) : s.history,
+    });
     playUrl(seed.audioUrl);
     set({ playing: true });
 
@@ -254,6 +294,16 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     set({ queue: q }); // index unchanged: from/to are both after it
   },
 
+  playPast: (track) => {
+    const { queue, index, contextKind } = get();
+    // slot it in right after the current song and advance to it: the
+    // upcoming queue is preserved (shifted down one), and when the replay
+    // ends playback continues from what was next anyway
+    const q = queue.slice();
+    q.splice(index + 1, 0, track);
+    get().playQueue(q, index + 1, contextKind ?? "list");
+  },
+
   toggle: () => {
     const el = els[active];
     if (!el) return;
@@ -311,6 +361,17 @@ let bound = false;
 export function bindAudio() {
   if (els.length === 0 || bound) return;
   bound = true;
+
+  // attach the elements to the DOM: media events from detached elements
+  // fire on the element and never reach document, so the delegated
+  // capture-phase listeners (store sync + play-count beacons) would see
+  // nothing. hidden keeps them invisible and out of the a11y tree.
+  for (const el of els) {
+    if (!el.isConnected) {
+      el.setAttribute("hidden", "");
+      document.body.appendChild(el);
+    }
+  }
 
   let consecutiveErrors = 0;
 

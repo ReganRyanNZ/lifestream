@@ -17,12 +17,16 @@ export const CONTEXT_LABEL: Record<PlayContextKind, string> = {
 /** Rows shown for the live queue (current song + up next) before "+N more". */
 const MAX_ROWS = 50;
 
+/** Played-history rows shown above the queue before "+N earlier". */
+const MAX_PAST_ROWS = 20;
+
 /** One queue row: the whole row plays (the current song toggles pause). */
 export function QueueRow({
   track,
   onPlay,
   current = false,
   numbered,
+  dimmed = false,
   trailing,
   style,
 }: {
@@ -32,6 +36,8 @@ export function QueueRow({
   current?: boolean;
   /** 1-based position shown to the user (hidden on hover for the play icon) */
   numbered?: number;
+  /** a played-history row — faded to read as "past", refocused on hover */
+  dimmed?: boolean;
   /** rendered at the row's end — the drag handle in the live queue */
   trailing?: ReactNode;
   style?: CSSProperties;
@@ -70,8 +76,12 @@ export function QueueRow({
           )}
         </span>
         <span
-          className={`min-w-0 flex-1 truncate text-sm ${
-            current ? "font-semibold text-accent" : ""
+          className={`min-w-0 flex-1 truncate text-sm transition-colors ${
+            current
+              ? "font-semibold text-accent"
+              : dimmed
+                ? "text-foreground/60 group-hover:text-foreground"
+                : ""
           }`}
         >
           {track.title}
@@ -100,6 +110,7 @@ type DragState = { k: number; id: string; startY: number; y: number; h: number; 
 export const QueuePanel = memo(function QueuePanel() {
   const queue = usePlayer((s) => s.queue);
   const index = usePlayer((s) => s.index);
+  const history = usePlayer((s) => s.history);
   const contextKind = usePlayer((s) => s.contextKind);
   const repeatOne = usePlayer((s) => s.repeatOne);
   const [albumBusy, setAlbumBusy] = useState(false);
@@ -153,6 +164,12 @@ export const QueuePanel = memo(function QueuePanel() {
 
   const current = queue[index];
   if (!current) return null;
+
+  // played-history, newest first (closest to the current song); the current
+  // song is hidden — it's shown below, accent-styled
+  const played = history.filter((t) => t.id !== current.id);
+  const past = played.slice(-MAX_PAST_ROWS).reverse();
+  const earlier = played.length - past.length;
 
   /** Swap what comes after the current song: album ↔ radio mix. Playback
    *  of the current song is never interrupted — only the queue behind it. */
@@ -208,6 +225,28 @@ export const QueuePanel = memo(function QueuePanel() {
 
   return (
     <section>
+      {/* scroll up past the queue header to reach songs played earlier —
+          clicking one replays it without disturbing what's up next */}
+      {past.length > 0 && (
+        <div className="mb-5">
+          <p className="mb-1.5 px-2 text-xs font-medium tracking-wide text-muted">
+            Recently played
+          </p>
+          <ol className="flex flex-col gap-0.5">
+            {past.map((t, i) => (
+              <QueueRow
+                key={`${t.id}-${i}`}
+                track={t}
+                dimmed
+                onPlay={() => usePlayer.getState().playPast(t)}
+              />
+            ))}
+          </ol>
+          {earlier > 0 && (
+            <p className="px-2 pt-2 text-xs text-muted">+{earlier} earlier songs</p>
+          )}
+        </div>
+      )}
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <h2 className="section-title !mb-0">Up next</h2>
         {repeatOne && (
