@@ -86,7 +86,9 @@ export function Player() {
     };
     document.addEventListener("visibilitychange", onVisibility);
     // media events don't bubble, but they DO travel through document in the
-    // capture phase — one delegated listener covers whichever element is active
+    // capture phase — one delegated listener covers whichever element is
+    // active. This only works because bindAudio() appends the audio elements
+    // to the DOM: events from detached elements never reach document.
     document.addEventListener("timeupdate", onTime, true);
     document.addEventListener("pause", onPause, true);
     document.addEventListener("ended", onPause, true);
